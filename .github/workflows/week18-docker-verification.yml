@@ -1,0 +1,82 @@
+name: Week 18 - Docker deployment verification
+on:
+  push:
+    branches:
+      - verification/week18-docker-evidence
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact academic submission
+        uses: actions/checkout@v4
+        with:
+          ref: 6a92847a83fab3734578879f89cfcda0e8bb5185
+      - name: Record environment and generate disposable secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          docker version
+          docker compose version
+          umask 077
+          printf 'POSTGRES_PASSWORD=%s\nJWT_SECRET=%s\n' "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" > .env
+      - name: Build and verify container deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose up --build -d
+          docker compose up -d --wait --wait-timeout 120
+          echo 'COMMAND: docker compose ps'
+          docker compose ps
+          echo 'COMMAND: curl -i http://localhost:8000/health'
+          curl --fail --show-error -i http://localhost:8000/health
+          echo
+          echo 'PostgreSQL database identity and applied migration'
+          docker compose exec -T db psql -v ON_ERROR_STOP=1 -U cases -d cases -c 'SELECT current_database(), current_setting('"'server_version'"');'
+          docker compose exec -T db psql -v ON_ERROR_STOP=1 -U cases -d cases -c 'SELECT version_num FROM alembic_version;'
+          test "$(docker compose exec -T db psql -At -U cases -d cases -c 'SELECT version_num FROM alembic_version;')" = 0001
+          echo 'PASS: migration revision 0001'
+      - name: Verify synthetic record lifecycle and persistence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, urllib.request, uuid, subprocess, secrets
+          base = 'http://localhost:8000'
+          def call(method, path, body=None, token=None, expected=200):
+              headers = {'Content-Type':'application/json'}
+              if token:
+                  headers['Authorization'] = 'Bearer ' + token
+              req = urllib.request.Request(base + path, data=json.dumps(body).encode() if body is not None else None, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=15) as response:
+                  assert response.status == expected, (method, path, response.status)
+                  print(method, path, 'HTTP', response.status, flush=True)
+                  raw = response.read()
+                  return json.loads(raw) if raw else None
+          credentials = {'email': str(uuid.uuid4()) + '@example.com', 'password': secrets.token_urlsafe(24)}
+          call('POST', '/auth/register', credentials, expected=201)
+          token = call('POST', '/auth/login', credentials)['access_token']
+          call('GET', '/auth/profile', token=token)
+          record = call('POST', '/cases', {'title':'Synthetic deployment verification'}, token, 201)
+          path = '/cases/' + record['id']
+          assert call('GET', path, token=token)['title'] == 'Synthetic deployment verification'
+          assert call('PATCH', path, {'status':'in_progress'}, token)['status'] == 'in_progress'
+          subprocess.run(['docker','compose','stop','api','db'], check=True)
+          subprocess.run(['docker','compose','up','-d','--wait','--wait-timeout','120'], check=True)
+          assert call('GET','/health')['status'] == 'ok'
+          assert call('GET', path, token=token)['status'] == 'in_progress'
+          print('PASS: PostgreSQL-backed record survived API and DB container stop/start', flush=True)
+          call('DELETE', path, token=token, expected=204)
+          PY
+          docker compose ps
+          curl --fail --show-error -i http://localhost:8000/health
+      - name: Clean up disposable test infrastructure
+        if: always()
+        shell: bash
+        run: |
+          docker compose down -v
+          rm -f .env
